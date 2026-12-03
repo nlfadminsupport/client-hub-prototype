@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Client Hub Prototype</title>
+<style>
+* { box-sizing: border-box }
+body { background: #eff4f1; color: #16332b; font: 16px system-ui; margin: 0 }
+main { max-width: 850px; margin: auto; padding: 4vw }
+h1 { font-size: clamp(2.2rem, 6vw, 4rem); margin: 0; letter-spacing: -.06em }
+h2 { margin-top: 0 }
+section, details { background: white; border: 1px solid #cbdad4; border-radius: 16px; padding: 1.4rem; margin: 1rem 0 }
+label { display: grid; gap: .35rem; margin: .8rem 0 }
+input, select, textarea, button { font: inherit; padding: .6rem .75rem; border-radius: 7px; border: 1px solid #9db4aa; min-width: 0 }
+button { background: #185641; color: white; cursor: pointer }
+button:disabled { opacity: .55; cursor: wait }
+summary { cursor: pointer }
+dl { background: #eff4f1; padding: 1rem; border-radius: 8px }
+dt { font-weight: 700 }
+dd { margin: 0 0 .7rem; overflow-wrap: anywhere; white-space: pre-wrap }
+dd:last-child { margin-bottom: 0 }
+#status { min-height: 1.5em; overflow-wrap: anywhere }
+</style>
+<main>
+<h1>Client Hub Prototype</h1>
+<p>Assign a coach or submit a weekly check-in to see the client’s linked fields update.</p>
+<details id="connection">
+<summary>Connect to a Supabase sandbox</summary>
+<form id="connect">
+<label>Project URL<input name="url" type="url" required placeholder="https://your-project.supabase.co"></label>
+<label>Publishable key<input name="key" required></label>
+<label>Demo user email<input name="email" type="email" required></label>
+<label>Demo user password<input name="password" type="password" required autocomplete="current-password"></label>
+<button>Connect</button>
+<button id="preview" type="button">Return to sample data</button>
+</form>
+</details>
+<p id="status" role="status"></p>
+<section>
+<label>Client<select id="client"></select></label>
+<dl>
+<dt>Coach lookup</dt><dd id="coachName"></dd>
+<dt>Last check-in notes</dt><dd id="latest"></dd>
+<dt>Check-in count</dt><dd id="count"></dd>
+<dt>All check-in dates</dt><dd id="dates"></dd>
+</dl>
+<form id="assign">
+<label>Linked coach<select id="coach"></select></label>
+<button>Save coach</button>
+</form>
+</section>
+<section>
+<h2>Add weekly check-in</h2>
+<form id="checkIn">
+<label>Check-in date<input id="date" type="date" required></label>
+<label>Notes<textarea id="notes" maxlength="1000" required rows="3"></textarea></label>
+<button>Save check-in</button>
+</form>
+</section>
+</main>
+<script>
+const el = id => document.getElementById(id);
+const today = new Date().toLocaleDateString('sv-SE');
+el('date').value = today;
+const demoCoaches = [{id: 1, name: 'Morgan Lee'}, {id: 2, name: 'Jordan Parker'}];
+const demoClients = [{id: 1, name: 'Alex Rivera', coach_id: 1}, {id: 2, name: 'Casey Brooks', coach_id: null}];
+const demoCheckIns = [{id: 1, client_id: 1, check_in_date: today, notes: 'Completed three planned sessions.'}];
+let remote = null;
+let clients = [];
+let coaches = [];
+
+function summarize(client, rows, coachList) {
+  const history = rows.filter(row => row.client_id === client.id)
+    .sort((a, b) => b.check_in_date.localeCompare(a.check_in_date) || b.id - a.id);
+  return {
+    ...client,
+    coach_name: coachList.find(coach => coach.id === client.coach_id)?.name,
+    check_in_count: history.length,
+    check_in_dates: history.map(row => row.check_in_date),
+    last_check_in_notes: history[0]?.notes
+  };
+}
+
+async function request(connection, path, method = 'GET', body) {
+  const headers = {apikey: connection.key, 'Content-Type': 'application/json'};
+  if (connection.token) headers.Authorization = 'Bearer ' + connection.token;
+  const result = await fetch(connection.url + path, {method, headers, body: JSON.stringify(body)});
+  const data = await result.json().catch(() => null);
+  if (!result.ok) throw new Error(data?.message ?? data?.msg ?? 'Supabase returned ' + result.status);
+  return data;
+}
+
+async function load(connection = remote) {
+  if (connection) {
+    const [nextClients, nextCoaches] = await Promise.all([
+      request(connection, '/rest/v1/client_summary?select=*&order=name'),
+      request(connection, '/rest/v1/coaches?select=id,name&order=name')
+    ]);
+    if (!nextClients.length) throw new Error('No clients are visible. Check the demo user app metadata and run the migration.');
+    clients = nextClients;
+    coaches = nextCoaches;
+  } else {
+    coaches = demoCoaches;
+    clients = demoClients.map(client => summarize(client, demoCheckIns, coaches));
+  }
+  const previous = el('client').value;
+  el('client').replaceChildren(...clients.map(client => new Option(client.name, client.id)));
+  if (clients.some(client => String(client.id) === previous)) el('client').value = previous;
+  el('coach').replaceChildren(new Option('Unassigned', ''), ...coaches.map(coach => new Option(coach.name, coach.id)));
+  render();
+}
+
+function render() {
+  const client = clients.find(row => String(row.id) === el('client').value);
+  el('coach').value = client.coach_id ?? '';
+  el('coachName').textContent = client.coach_name ?? 'Unassigned';
+  el('latest').textContent = client.last_check_in_notes ?? 'No check-ins yet';
+  el('count').textContent = client.check_in_count;
+  el('dates').textContent = client.check_in_dates?.join(', ') || 'No check-ins yet';
+}
+
+async function run(action, success) {
+  const controls = [...document.querySelectorAll('button, input, textarea, select')];
+  controls.forEach(control => control.disabled = true);
+  try {
+    await action();
+    el('status').textContent = success + (remote ? ' Supabase sandbox.' : ' Sample data for this tab.');
+  } catch (error) {
+    el('status').textContent = error.message;
+  } finally {
+    controls.forEach(control => control.disabled = false);
+  }
+}
+
+el('client').onchange = render;
+el('connect').onsubmit = event => {
+  event.preventDefault();
+  const fields = new FormData(event.currentTarget);
+  const url = new URL(fields.get('url'));
+  if (url.protocol !== 'https:' || !url.hostname.endsWith('.supabase.co') || url.username || url.password) {
+    el('status').textContent = 'Enter your HTTPS Supabase project URL.';
+    return;
+  }
+  run(async () => {
+    const connection = {url: url.origin, key: fields.get('key').trim()};
+    const session = await request(connection, '/auth/v1/token?grant_type=password', 'POST', {
+      email: fields.get('email'), password: fields.get('password')
+    });
+    connection.token = session.access_token;
+    await load(connection);
+    remote = connection;
+    el('connect').reset();
+    el('connection').open = false;
+  }, 'Connected.');
+};
+el('preview').onclick = () => run(async () => {
+  await load(null);
+  remote = null;
+}, 'Preview ready.');
+el('assign').onsubmit = event => {
+  event.preventDefault();
+  const id = Number(el('client').value);
+  const coachId = Number(el('coach').value) || null;
+  run(async () => {
+    if (remote) await request(remote, '/rest/v1/clients?id=eq.' + id, 'PATCH', {coach_id: coachId});
+    else demoClients.find(client => client.id === id).coach_id = coachId;
+    await load();
+  }, 'Coach saved.');
+};
+el('checkIn').onsubmit = event => {
+  event.preventDefault();
+  const row = {client_id: Number(el('client').value), check_in_date: el('date').value, notes: el('notes').value.trim()};
+  if (!row.notes) {
+    el('status').textContent = 'Enter check-in notes.';
+    return;
+  }
+  run(async () => {
+    if (remote) await request(remote, '/rest/v1/check_ins', 'POST', row);
+    else demoCheckIns.push({...row, id: demoCheckIns.length + 1});
+    el('notes').value = '';
+    await load();
+  }, 'Check-in saved.');
+};
+run(() => load(), 'Preview ready.');
+</script>
